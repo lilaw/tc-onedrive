@@ -297,9 +297,10 @@ pub fn upload_file(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
-        let send_res = handle
-            .join()
-            .unwrap_or_else(|_| bail!("upload worker thread panicked"));
+        let send_res = match handle.join() {
+            Ok(res) => res,
+            Err(_) => bail!("upload worker thread panicked"),
+        };
 
         if aborted.load(Ordering::Relaxed) {
             if !resume_on {

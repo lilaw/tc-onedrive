@@ -530,7 +530,7 @@ pub unsafe extern "system" fn FsGetFileW(
             .clone()
             .or_else(|| item.etag.clone())
             .unwrap_or_default();
-        let item_id = item.id.clone();
+        let refresh_item_id = item.id.clone();
         let remote_mtime = item
             .last_modified
             .as_deref()
@@ -542,14 +542,14 @@ pub unsafe extern "system" fn FsGetFileW(
         let outcome = download::download_file_mt(
             &client.http_transfer,
             &settings,
-            &item_id,
+            &item.id,
             &version_tag,
             item.size,
             download_url,
             &local_path,
             move || {
                 let c = GraphClient::new(refresh_acc.clone(), refresh_settings.clone())?;
-                c.refresh_download_url(&item_id)
+                c.refresh_download_url(&refresh_item_id)
             },
             |pct| report_progress(&remote, &local, pct),
         );

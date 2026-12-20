@@ -4,7 +4,8 @@
 //! small, loads instantaneously inside Total Commander, and opens centered over
 //! TC's main window.
 
-use crate::config::{self, Settings};
+#[cfg(windows)]
+use crate::config::Settings;
 
 #[cfg(windows)]
 mod win {
@@ -86,7 +87,12 @@ mod win {
 
     fn build_template() -> Vec<u16> {
         let mut buf = Vec::with_capacity(1024);
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
+        let style = WS_POPUP
+            | WS_CAPTION
+            | WS_SYSMENU
+            | DS_MODALFRAME as u32
+            | DS_CENTER as u32
+            | DS_SETFONT as u32;
         let item_count: u16 = 14;
         push_u32(&mut buf, style);
         push_u32(&mut buf, 0); // dwExtendedStyle
@@ -326,7 +332,7 @@ pub use win::{message_box, show_settings_dialog};
 
 #[cfg(not(windows))]
 pub fn show_settings_dialog(_parent: *mut core::ffi::c_void) -> bool {
-    let _ = config::load_settings();
+    let _ = crate::config::load_settings();
     false
 }
 
