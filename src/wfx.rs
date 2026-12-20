@@ -459,13 +459,21 @@ pub unsafe extern "system" fn FsExecuteFileW(
                 let settings = config::load_settings();
                 match auth::browser_login(&settings) {
                     Ok(email) => {
-                        settings_ui::message_box(
-                            main_win,
-                            "OneDrive Fast",
-                            &format!("登录成功！账号：{email}\n按 Ctrl+R 刷新即可看到账号文件夹。"),
-                            false,
-                        );
-                        FS_EXEC_OK
+                        // Return FS_EXEC_SYMLINK pointing to `\<email>\` so Total Commander
+                        // immediately refreshes and enters the newly logged-in OneDrive account
+                        // without requiring a manual Ctrl+R (same as Ghisler's Cloud Plugin).
+                        if !remote_name.is_null() {
+                            let target = format!("\\{email}\\");
+                            let units: Vec<u16> = target
+                                .encode_utf16()
+                                .take(MAX_PATH.saturating_sub(1))
+                                .chain(std::iter::once(0))
+                                .collect();
+                            unsafe {
+                                ptr::copy_nonoverlapping(units.as_ptr(), remote_name, units.len());
+                            }
+                        }
+                        FS_EXEC_SYMLINK
                     }
                     Err(err) => {
                         settings_ui::message_box(
