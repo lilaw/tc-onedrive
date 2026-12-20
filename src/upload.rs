@@ -6,7 +6,7 @@ use crate::{
     graph::{self, GraphClient},
 };
 use anyhow::{Context, Result, bail};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -54,6 +54,35 @@ fn save_sessions(map: &HashMap<String, StoredUploadSession>) {
 
 fn session_key(account: &str, local_path: &Path, remote_rel: &str) -> String {
     format!("{account}|{}|{remote_rel}", local_path.to_string_lossy())
+}
+
+/// Returns `true` if a matching unfinished upload session exists for `local_path` -> `remote_rel`.
+pub fn has_resumable_session(
+    account: &str,
+    settings: &Settings,
+    local_path: &Path,
+    remote_rel: &str,
+) -> bool {
+    if !settings.resume_enabled {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(local_path) else {
+        return false;
+    };
+    let total_size = meta.len();
+    if total_size <= SIMPLE_UPLOAD_LIMIT {
+        return false;
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = session_key(account, local_path, remote_rel);
+    load_sessions()
+        .get(&key)
+        .is_some_and(|s| s.size == total_size && s.mtime_secs == mtime_secs)
 }
 
 /// Parses OneDrive's `nextExpectedRanges` (e.g. `["10485760-"]`) into the next byte offset.
@@ -121,15 +150,28 @@ pub fn upload_file(
         let mut bytes = Vec::with_capacity(total_size as usize);
         file.read_to_end(&mut bytes)?;
         let url = graph::content_url_for_path(remote_rel);
-        let token = client.token()?;
-        let resp = graph::send_with_retry(|| {
+        let mut token = client.token()?;
+        let mut resp = graph::send_with_retry(|| {
             client
-                .http
+                .http_transfer
                 .put(&url)
                 .bearer_auth(&token)
                 .header("Content-Type", "application/octet-stream")
                 .body(bytes.clone())
         })?;
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && let Ok(fresh) = client.force_refresh_token()
+        {
+            token = fresh;
+            resp = graph::send_with_retry(|| {
+                client
+                    .http_transfer
+                    .put(&url)
+                    .bearer_auth(&token)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(bytes.clone())
+            })?;
+        }
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().unwrap_or_default();
@@ -155,7 +197,7 @@ pub fn upload_file(
         && let Some(saved) = sessions.get(&key)
         && saved.size == total_size
         && saved.mtime_secs == mtime_secs
-        && let Ok(resp) = client.http.get(&saved.upload_url).send()
+        && let Ok(resp) = client.http_meta.get(&saved.upload_url).send()
     {
         if resp.status() == StatusCode::OK {
             if let Ok(st) = resp.json::<SessionStatus>() {
@@ -172,17 +214,10 @@ pub fn upload_file(
         Some(url) => url,
         None => {
             let create_url = graph::upload_session_url_for_path(remote_rel);
-            let token = client.token()?;
             let body = serde_json::json!({
                 "item": { "@microsoft.graph.conflictBehavior": "replace" }
             });
-            let resp = graph::send_with_retry(|| {
-                client
-                    .http
-                    .post(&create_url)
-                    .bearer_auth(&token)
-                    .json(&body)
-            })?;
+            let resp = client.request_json(Method::POST, &create_url, Some(&body))?;
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().unwrap_or_default();
@@ -211,17 +246,19 @@ pub fn upload_file(
     let mut last_pct = ((offset as u128 * 100) / total_size as u128).min(100) as i32;
     if !on_progress(last_pct) {
         if !resume_on {
-            let _ = client.http.delete(&upload_url).send();
+            let _ = client.http_meta.delete(&upload_url).send();
         }
         return Ok(TransferOutcome::Aborted);
     }
 
+    let mut frag_attempt = 0u32;
     while offset < total_size {
         let len = (total_size - offset).min(chunk_size);
         let end = offset + len - 1;
         let mut chunk_buf = vec![0u8; len as usize];
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut chunk_buf)?;
+        progress_bytes.store(offset, Ordering::Relaxed);
 
         let reader = ChunkProgressReader {
             data: chunk_buf,
@@ -230,7 +267,7 @@ pub fn upload_file(
             aborted: aborted.clone(),
             progress_bytes: progress_bytes.clone(),
         };
-        let http_w = client.http.clone();
+        let http_w = client.http_transfer.clone();
         let url_w = upload_url.clone();
         let range_header = format!("bytes {offset}-{end}/{total_size}");
         let done_flag = Arc::new(AtomicBool::new(false));
@@ -266,12 +303,27 @@ pub fn upload_file(
 
         if aborted.load(Ordering::Relaxed) {
             if !resume_on {
-                let _ = client.http.delete(&upload_url).send();
+                let _ = client.http_meta.delete(&upload_url).send();
             }
             return Ok(TransferOutcome::Aborted);
         }
 
-        let resp = send_res.context("upload fragment request failed")?;
+        let resp = match send_res {
+            Ok(r) => r,
+            Err(err) if frag_attempt < 3 => {
+                frag_attempt += 1;
+                std::thread::sleep(std::time::Duration::from_secs(u64::from(frag_attempt)));
+                if let Ok(probe) = client.http_meta.get(&upload_url).send()
+                    && probe.status() == StatusCode::OK
+                    && let Ok(st) = probe.json::<SessionStatus>()
+                {
+                    offset = parse_next_expected_offset(&st.next_expected_ranges, total_size);
+                }
+                continue;
+            }
+            Err(err) => return Err(err).context("upload fragment request failed"),
+        };
+
         let status = resp.status();
         match status {
             StatusCode::OK | StatusCode::CREATED => {
@@ -284,6 +336,7 @@ pub fn upload_file(
                 return Ok(TransferOutcome::Ok);
             }
             StatusCode::ACCEPTED => {
+                frag_attempt = 0;
                 if let Ok(st) = resp.json::<SessionStatus>() {
                     let next = parse_next_expected_offset(&st.next_expected_ranges, total_size);
                     offset = if next > offset { next } else { offset + len };
@@ -291,6 +344,32 @@ pub fn upload_file(
                     offset += len;
                 }
                 last_pct = ((offset as u128 * 100) / total_size as u128).min(100) as i32;
+            }
+            s if (s == StatusCode::TOO_MANY_REQUESTS || s.is_server_error())
+                && frag_attempt < 3 =>
+            {
+                frag_attempt += 1;
+                let wait_secs = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(1u64 << frag_attempt)
+                    .clamp(1, 30);
+                std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                if let Ok(probe) = client.http_meta.get(&upload_url).send()
+                    && probe.status() == StatusCode::OK
+                    && let Ok(st) = probe.json::<SessionStatus>()
+                {
+                    offset = parse_next_expected_offset(&st.next_expected_ranges, total_size);
+                }
+            }
+            StatusCode::NOT_FOUND | StatusCode::GONE => {
+                if resume_on {
+                    sessions.remove(&key);
+                    save_sessions(&sessions);
+                }
+                bail!("OneDrive upload session expired ({status}); retry to start a new session");
             }
             _ => {
                 let text = resp.text().unwrap_or_default();

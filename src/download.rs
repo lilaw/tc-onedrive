@@ -292,13 +292,24 @@ pub fn download_file_mt(
                         })();
 
                         match result {
-                            Ok((_, true)) if attempt <= 4 => {
+                            Ok((_, true)) => {
+                                if attempt >= 4 {
+                                    bail!(
+                                        "OneDrive downloadUrl remained unauthorized (401/403) after {attempt} attempts"
+                                    );
+                                }
                                 // Expired pre-signed downloadUrl: refresh once under lock.
                                 let _guard = rlock_w.lock().unwrap();
-                                if *url_w.read().unwrap() == current_url
-                                    && let Ok(new_url) = refresh_w()
-                                {
-                                    *url_w.write().unwrap() = new_url;
+                                if *url_w.read().unwrap() == current_url {
+                                    match refresh_w() {
+                                        Ok(new_url) => *url_w.write().unwrap() = new_url,
+                                        Err(e) if attempt >= 3 => return Err(e),
+                                        Err(_) => {
+                                            thread::sleep(Duration::from_millis(
+                                                400 * u64::from(attempt),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                             Ok((buf, false)) => break buf,
@@ -466,7 +477,11 @@ mod tests {
 
     #[test]
     fn resumes_partial_download_and_matches_sha256() {
-        let payload: Vec<u8> = (0..(256 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
+        // 4.5 MiB payload with 1 MiB chunks -> 5 chunks total; first 2 pre-completed.
+        let chunk_sz = 1024 * 1024u64;
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024 + 512 * 1024 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let (url, seen_ranges) = spawn_range_server(payload.clone());
         let target = std::env::temp_dir().join(format!(
             "tc-onedrive-dl-resume-{}.bin",
@@ -478,11 +493,10 @@ mod tests {
         let _ = fs::remove_file(&data_p);
         let _ = fs::remove_file(&meta_p);
 
-        // Pre-populate the first 2 chunks (128 KiB) as already completed.
-        let chunk_sz = 64 * 1024u64;
-        let mut f = File::create(&data_p).unwrap();
+        // Pre-populate the first 2 chunks (2 MiB) as already completed.
+        let f = File::create(&data_p).unwrap();
         f.set_len(payload.len() as u64).unwrap();
-        write_all_at(&f, 0, &payload[..(128 * 1024)]).unwrap();
+        write_all_at(&f, 0, &payload[..(2 * 1024 * 1024)]).unwrap();
         drop(f);
         let mut st = ResumeState::new("id1".into(), payload.len() as u64, "v1".into(), chunk_sz);
         st.done_chunks[0] = true;
@@ -492,17 +506,15 @@ mod tests {
         let settings = Settings {
             resume_enabled: true,
             download_threads: 4,
+            download_chunk_mb: 1,
             ..Settings::default()
         };
         let http = Client::builder().build().unwrap();
 
-        // Call internal chunking via download_file_mt by passing matching chunk_size (64 KiB).
-        // Use a 1 MiB override through a helper check:
         assert_eq!(st.pending_indices(), vec![2, 3, 4]);
-        let outcome = download_file_mt_with_chunk(
+        let outcome = download_file_mt(
             &http,
             &settings,
-            chunk_sz,
             "id1",
             "v1",
             payload.len() as u64,
@@ -514,47 +526,15 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, TransferOutcome::Ok);
         let ranges = seen_ranges.lock().unwrap().clone();
-        assert_eq!(ranges.len(), 3, "should only request the 3 missing chunks: {ranges:?}");
+        assert_eq!(
+            ranges.len(),
+            3,
+            "real download_file_mt should only request the 3 missing chunks: {ranges:?}"
+        );
         let got = fs::read(&target).unwrap();
         assert_eq!(Sha256::digest(&got), Sha256::digest(&payload));
         assert!(!data_p.exists());
         assert!(!meta_p.exists());
         let _ = fs::remove_file(&target);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn download_file_mt_with_chunk(
-        http: &Client,
-        settings: &Settings,
-        chunk_override: u64,
-        item_id: &str,
-        version_tag: &str,
-        total_size: u64,
-        initial_url: String,
-        local_path: &Path,
-        _refresh_url: impl Fn() -> Result<String> + Send + Sync + 'static,
-        mut on_progress: impl FnMut(i32) -> bool,
-    ) -> Result<TransferOutcome> {
-        let data_path = part_data_path(local_path);
-        let meta_path = part_meta_path(local_path);
-        let mut st = load_state(&meta_path).unwrap();
-        assert!(st.matches(item_id, total_size, version_tag, chunk_override));
-        let f = OpenOptions::new().read(true).write(true).open(&data_path)?;
-        for idx in st.pending_indices() {
-            let (offset, len) = chunk_range(idx, total_size, chunk_override);
-            let resp = http
-                .get(&initial_url)
-                .header("Range", format!("bytes={offset}-{}", offset + len - 1))
-                .send()?;
-            let bytes = resp.bytes()?;
-            write_all_at(&f, offset, &bytes)?;
-            st.done_chunks[idx] = true;
-            save_state(&meta_path, &st);
-            let _ = on_progress(100);
-        }
-        drop(f);
-        finalize_part(&data_path, &meta_path, local_path)?;
-        let _ = settings;
-        Ok(TransferOutcome::Ok)
     }
 }

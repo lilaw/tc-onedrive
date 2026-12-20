@@ -15,11 +15,11 @@ mod win {
         Foundation::{HWND, LPARAM, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            BS_AUTOCHECKBOX, CheckDlgButton, DS_CENTER, DS_MODALFRAME, DS_SETFONT,
-            DialogBoxIndirectParamW, ES_AUTOHSCROLL, EndDialog, GetDlgItemTextW,
-            IsDlgButtonChecked, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
-            SetDlgItemTextW, WM_COMMAND, WM_INITDIALOG, WS_BORDER, WS_CAPTION, WS_CHILD,
-            WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+            BS_AUTOCHECKBOX, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW,
+            ES_AUTOHSCROLL, EndDialog, GetDlgItemTextW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+            MessageBoxW, SendDlgItemMessageW, SetDlgItemTextW, WM_CLOSE, WM_COMMAND,
+            WM_INITDIALOG, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+            WS_VISIBLE,
         },
     };
 
@@ -36,8 +36,10 @@ mod win {
     const CLASS_EDIT: u16 = 0x0081;
     const CLASS_STATIC: u16 = 0x0082;
     const BS_DEFPUSHBUTTON_U32: u32 = 0x0001;
-    const BST_CHECKED_U32: u32 = 1;
-    const BST_UNCHECKED_U32: u32 = 0;
+    const BM_GETCHECK: u32 = 0x00F0;
+    const BM_SETCHECK: u32 = 0x00F1;
+    const BST_UNCHECKED: usize = 0;
+    const BST_CHECKED: usize = 1;
 
     static ACTIVE_SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
     static SAVED_FLAG: Mutex<bool> = Mutex::new(false);
@@ -225,14 +227,16 @@ mod win {
                     .clone()
                     .unwrap_or_default();
                 unsafe {
-                    CheckDlgButton(
+                    SendDlgItemMessageW(
                         hwnd,
                         ID_RESUME as i32,
+                        BM_SETCHECK,
                         if s.resume_enabled {
-                            BST_CHECKED_U32
+                            BST_CHECKED
                         } else {
-                            BST_UNCHECKED_U32
+                            BST_UNCHECKED
                         },
+                        0,
                     );
                     SetDlgItemTextW(hwnd, ID_THREADS as i32, to_wide(&s.download_threads.to_string()).as_ptr());
                     SetDlgItemTextW(hwnd, ID_DL_CHUNK as i32, to_wide(&s.download_chunk_mb.to_string()).as_ptr());
@@ -245,7 +249,9 @@ mod win {
             WM_COMMAND => {
                 let cmd = (wparam & 0xFFFF) as u16;
                 if cmd == ID_OK {
-                    let resume = unsafe { IsDlgButtonChecked(hwnd, ID_RESUME as i32) } == BST_CHECKED_U32;
+                    let check_state =
+                        unsafe { SendDlgItemMessageW(hwnd, ID_RESUME as i32, BM_GETCHECK, 0, 0) };
+                    let resume = (check_state as usize) == BST_CHECKED;
                     let threads = read_dlg_text(hwnd, ID_THREADS).trim().parse::<u8>().unwrap_or(6);
                     let dl_chunk = read_dlg_text(hwnd, ID_DL_CHUNK).trim().parse::<u8>().unwrap_or(4);
                     let ul_chunk = read_dlg_text(hwnd, ID_UL_CHUNK).trim().parse::<u8>().unwrap_or(10);
@@ -276,6 +282,12 @@ mod win {
                 } else {
                     0
                 }
+            }
+            WM_CLOSE => {
+                unsafe {
+                    EndDialog(hwnd, ID_CANCEL as isize);
+                }
+                1
             }
             _ => 0,
         }

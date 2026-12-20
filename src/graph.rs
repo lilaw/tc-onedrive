@@ -102,13 +102,19 @@ pub fn item_url_for_path(rel_path: &str) -> String {
     }
 }
 
-pub fn children_url_for_path(rel_path: &str) -> String {
+/// Collection URL for `POST` (e.g. `create_folder`) — MUST NOT contain `$top` query params.
+pub fn children_collection_url(rel_path: &str) -> String {
     let encoded = encode_onedrive_path(rel_path);
     if encoded.is_empty() {
-        format!("{GRAPH_BASE}/root/children?$top=200")
+        format!("{GRAPH_BASE}/root/children")
     } else {
-        format!("{GRAPH_BASE}/root:/{encoded}:/children?$top=200")
+        format!("{GRAPH_BASE}/root:/{encoded}:/children")
     }
+}
+
+/// Paginated `GET` URL for `list_dir`.
+pub fn children_list_url(rel_path: &str) -> String {
+    format!("{}?$top=200", children_collection_url(rel_path))
 }
 
 pub fn content_url_for_path(rel_path: &str) -> String {
@@ -145,6 +151,17 @@ pub fn rfc3339_to_filetime(ts: &str) -> u64 {
     let unix_secs = unix_days * 86_400 + hh * 3_600 + mm * 60 + ss;
     let ticks = (unix_secs + 11_644_473_600).saturating_mul(10_000_000);
     ticks.max(0) as u64
+}
+
+/// Converts Windows `FILETIME` ticks (100ns since 1601-01-01 UTC) into `SystemTime`.
+pub fn filetime_to_system_time(ticks: u64) -> Option<std::time::SystemTime> {
+    if ticks == 0 {
+        return None;
+    }
+    let total_secs = ticks / 10_000_000;
+    let unix_secs = total_secs.checked_sub(11_644_473_600)?;
+    let sub_nanos = ((ticks % 10_000_000) * 100) as u32;
+    std::time::UNIX_EPOCH.checked_add(Duration::new(unix_secs, sub_nanos))
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -184,16 +201,21 @@ pub fn send_with_retry(mut make_req: impl FnMut() -> reqwest::blocking::RequestB
 pub struct GraphClient {
     pub account: String,
     pub settings: Settings,
-    pub http: Client,
+    /// Short-timeout client (30s) for metadata & session control JSON calls.
+    pub http_meta: Client,
+    /// Uncapped transfer client (TCP keepalive + connect timeout) for large binary chunks.
+    pub http_transfer: Client,
 }
 
 impl GraphClient {
     pub fn new(account: String, settings: Settings) -> Result<Self> {
-        let http = config::build_http_client(&settings, 60)?;
+        let http_meta = config::build_http_client(&settings, Some(30))?;
+        let http_transfer = config::build_http_client(&settings, None)?;
         Ok(Self {
             account,
             settings,
-            http,
+            http_meta,
+            http_transfer,
         })
     }
 
@@ -201,20 +223,42 @@ impl GraphClient {
         auth::valid_access_token(&self.account, &self.settings)
     }
 
-    fn request_json(
+    pub fn force_refresh_token(&self) -> Result<String> {
+        auth::force_refresh_access_token(&self.account, &self.settings)
+    }
+
+    pub fn request_json(
         &self,
         method: Method,
         url: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<Response> {
-        let token = self.token()?;
-        let resp = send_with_retry(|| {
-            let mut req = self.http.request(method.clone(), url).bearer_auth(&token);
+        let mut token = self.token()?;
+        let mut resp = send_with_retry(|| {
+            let mut req = self
+                .http_meta
+                .request(method.clone(), url)
+                .bearer_auth(&token);
             if let Some(json) = body {
                 req = req.json(json);
             }
             req
         })?;
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && let Ok(fresh) = self.force_refresh_token()
+        {
+            token = fresh;
+            resp = send_with_retry(|| {
+                let mut req = self
+                    .http_meta
+                    .request(method.clone(), url)
+                    .bearer_auth(&token);
+                if let Some(json) = body {
+                    req = req.json(json);
+                }
+                req
+            })?;
+        }
         Ok(resp)
     }
 
@@ -228,7 +272,7 @@ impl GraphClient {
             return Ok(hit.items.clone());
         }
 
-        let mut url = children_url_for_path(rel_path);
+        let mut url = children_list_url(rel_path);
         let mut items = Vec::new();
         loop {
             let resp = self.request_json(Method::GET, &url, None)?;
@@ -257,6 +301,20 @@ impl GraphClient {
             },
         );
         Ok(items)
+    }
+
+    pub fn item_exists(&self, rel_path: &str) -> Result<bool> {
+        let url = item_url_for_path(rel_path);
+        let resp = self.request_json(Method::GET, &url, None)?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(true)
+        } else if status == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            let text = resp.text().unwrap_or_default();
+            bail!("Graph item_exists({rel_path}) failed ({status}): {text}");
+        }
     }
 
     pub fn get_item_by_path(&self, rel_path: &str) -> Result<DriveItem> {
@@ -294,7 +352,7 @@ impl GraphClient {
             None => ("", norm.as_str()),
         };
         ensure!(!name.is_empty(), "folder name cannot be empty");
-        let url = children_url_for_path(parent);
+        let url = children_collection_url(parent);
         let body = serde_json::json!({
             "name": name,
             "folder": {},
@@ -322,14 +380,17 @@ impl GraphClient {
         Ok(())
     }
 
-    pub fn rename_or_move(&self, old_rel: &str, new_rel: &str) -> Result<DriveItem> {
+    pub fn rename_or_move(&self, old_rel: &str, new_rel: &str, overwrite: bool) -> Result<DriveItem> {
         let item = self.get_item_by_path(old_rel)?;
         let new_norm = normalize_rel(new_rel);
         let (new_parent, new_name) = match new_norm.rsplit_once('/') {
             Some((p, n)) => (p, n),
             None => ("", new_norm.as_str()),
         };
-        let mut body = serde_json::json!({ "name": new_name });
+        let mut body = serde_json::json!({
+            "name": new_name,
+            "@microsoft.graph.conflictBehavior": if overwrite { "replace" } else { "fail" }
+        });
         let old_norm = normalize_rel(old_rel);
         let old_parent = old_norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if old_parent != new_parent {
@@ -359,7 +420,11 @@ mod tests {
             "%E8%A7%86%E9%A2%91/EP01%20%231%20%5B100%25%5D.mp4"
         );
         assert_eq!(
-            children_url_for_path(""),
+            children_collection_url(""),
+            "https://graph.microsoft.com/v1.0/me/drive/root/children"
+        );
+        assert_eq!(
+            children_list_url(""),
             "https://graph.microsoft.com/v1.0/me/drive/root/children?$top=200"
         );
         assert_eq!(
@@ -369,11 +434,11 @@ mod tests {
     }
 
     #[test]
-    fn converts_iso_timestamp_to_filetime() {
-        assert_eq!(
-            rfc3339_to_filetime("1970-01-01T00:00:00Z"),
-            116_444_736_000_000_000
-        );
+    fn converts_iso_timestamp_to_filetime_and_system_time() {
+        let ticks = rfc3339_to_filetime("1970-01-01T00:00:00Z");
+        assert_eq!(ticks, 116_444_736_000_000_000);
+        assert_eq!(filetime_to_system_time(ticks), Some(std::time::UNIX_EPOCH));
         assert_eq!(rfc3339_to_filetime("bad"), 0);
+        assert_eq!(filetime_to_system_time(0), None);
     }
 }

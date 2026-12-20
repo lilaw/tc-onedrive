@@ -141,10 +141,20 @@ pub fn save_settings(settings: &Settings) -> Result<()> {
 }
 
 /// Builds a blocking HTTP client honoring the plugin's optional proxy setting.
-pub fn build_http_client(settings: &Settings, timeout_secs: u64) -> Result<reqwest::blocking::Client> {
+///
+/// Pass `Some(secs)` for short metadata/OAuth JSON requests, or `None` for
+/// large binary chunk downloads and upload fragments so multi-megabyte chunks
+/// are never killed by a fixed wall-clock timeout on slower links.
+pub fn build_http_client(
+    settings: &Settings,
+    timeout_secs: Option<u64>,
+) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(timeout_secs));
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(secs) = timeout_secs {
+        builder = builder.timeout(Duration::from_secs(secs));
+    }
     let proxy = settings.proxy_url.trim();
     if !proxy.is_empty() {
         builder = builder.proxy(

@@ -30,12 +30,15 @@ type Hwnd = *mut c_void;
 const VIRTUAL_ADD_ACCOUNT: &str = "[+ 登录新账号]";
 const VIRTUAL_SETTINGS: &str = "[⚙ 插件设置]";
 
-// Return codes from `fsplugin.h`.
+// Exact return codes from Total Commander `fsplugin.h`.
 const FS_FILE_OK: c_int = 0;
-const FS_FILE_EXISTS: c_int = 2;
+const FS_FILE_EXISTS: c_int = 1;
+#[allow(dead_code)]
+const FS_FILE_NOTFOUND: c_int = 2;
 const FS_FILE_READERROR: c_int = 3;
 const FS_FILE_WRITEERROR: c_int = 4;
 const FS_FILE_USERABORT: c_int = 5;
+const FS_FILE_NOTSUPPORTED: c_int = 6;
 
 const FS_COPYFLAGS_OVERWRITE: c_int = 1;
 const FS_COPYFLAGS_RESUME: c_int = 2;
@@ -51,6 +54,8 @@ const BG_ASK_USER: c_int = 4;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const ERROR_PATH_NOT_FOUND_U32: u32 = 3;
+const ERROR_NO_MORE_FILES_U32: u32 = 18;
 const MAX_PATH: usize = 260;
 
 #[repr(C)]
@@ -244,6 +249,17 @@ fn invalid_handle() -> *mut c_void {
     (-1isize) as *mut c_void
 }
 
+fn set_win32_last_error(code: u32) {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::Foundation::SetLastError(code);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = code;
+    }
+}
+
 // ============================================================================
 // Required Total Commander WFX exports (ANSI stubs + full Unicode *W API)
 // ============================================================================
@@ -363,6 +379,7 @@ pub unsafe extern "system" fn FsFindFirstW(
                     Ok(entries) => entries.iter().map(drive_item_to_find).collect(),
                     Err(err) => {
                         log_msg(&format!("OneDrive list root error: {err:#}"));
+                        set_win32_last_error(ERROR_PATH_NOT_FOUND_U32);
                         return invalid_handle();
                     }
                 }
@@ -373,6 +390,7 @@ pub unsafe extern "system" fn FsFindFirstW(
                     Ok(entries) => entries.iter().map(drive_item_to_find).collect(),
                     Err(err) => {
                         log_msg(&format!("OneDrive list error ({rel}): {err:#}"));
+                        set_win32_last_error(ERROR_PATH_NOT_FOUND_U32);
                         return invalid_handle();
                     }
                 }
@@ -380,6 +398,9 @@ pub unsafe extern "system" fn FsFindFirstW(
             VirtualPath::AddAccount | VirtualPath::Settings => Vec::new(),
         };
         if items.is_empty() {
+            // Total Commander checks GetLastError() == ERROR_NO_MORE_FILES (18) to distinguish
+            // a valid empty folder from a missing/unreachable folder.
+            set_win32_last_error(ERROR_NO_MORE_FILES_U32);
             return invalid_handle();
         }
         unsafe {
@@ -401,6 +422,7 @@ pub unsafe extern "system" fn FsFindNextW(
         }
         let fh = unsafe { &mut *(handle.cast::<FindHandle>()) };
         if fh.index >= fh.items.len() {
+            set_win32_last_error(ERROR_NO_MORE_FILES_U32);
             return 0;
         }
         unsafe {
@@ -509,11 +531,16 @@ pub unsafe extern "system" fn FsGetFileW(
             .or_else(|| item.etag.clone())
             .unwrap_or_default();
         let item_id = item.id.clone();
+        let remote_mtime = item
+            .last_modified
+            .as_deref()
+            .map(graph::rfc3339_to_filetime)
+            .and_then(graph::filetime_to_system_time);
         let refresh_acc = account.clone();
         let refresh_settings = settings.clone();
 
         let outcome = download::download_file_mt(
-            &client.http,
+            &client.http_transfer,
             &settings,
             &item_id,
             &version_tag,
@@ -528,7 +555,14 @@ pub unsafe extern "system" fn FsGetFileW(
         );
 
         match outcome {
-            Ok(TransferOutcome::Ok) => FS_FILE_OK,
+            Ok(TransferOutcome::Ok) => {
+                if let Some(mtime) = remote_mtime
+                    && let Ok(f) = std::fs::File::options().write(true).open(&local_path)
+                {
+                    let _ = f.set_modified(mtime);
+                }
+                FS_FILE_OK
+            }
             Ok(TransferOutcome::Aborted) => FS_FILE_USERABORT,
             Err(err) => {
                 log_msg(&format!("OneDrive download error ({rel}): {err:#}"));
@@ -543,23 +577,41 @@ pub unsafe extern "system" fn FsGetFileW(
 pub unsafe extern "system" fn FsPutFileW(
     local_name: *const u16,
     remote_name: *mut u16,
-    _copy_flags: c_int,
+    copy_flags: c_int,
 ) -> c_int {
     let res = catch_unwind(|| {
         let local = unsafe { wstr_to_string(local_name) };
         let remote = unsafe { wstr_to_string(remote_name) };
+        let local_path = Path::new(&local);
         let VirtualPath::Remote { account, rel } = parse_virtual_path(&remote) else {
             return FS_FILE_WRITEERROR;
         };
         let settings = config::load_settings();
-        let client = match GraphClient::new(account, settings.clone()) {
+        let client = match GraphClient::new(account.clone(), settings.clone()) {
             Ok(c) => c,
             Err(e) => {
                 log_msg(&format!("OneDrive client init error: {e:#}"));
                 return FS_FILE_WRITEERROR;
             }
         };
-        match upload::upload_file(&client, &settings, Path::new(&local), &rel, |pct| {
+
+        // Honor Total Commander's overwrite confirmation flow unless we are
+        // resuming an already-started uploadSession for this exact local file.
+        if (copy_flags & FS_COPYFLAGS_OVERWRITE) == 0
+            && (copy_flags & FS_COPYFLAGS_RESUME) == 0
+            && !upload::has_resumable_session(&account, &settings, local_path, &rel)
+        {
+            match client.item_exists(&rel) {
+                Ok(true) => return FS_FILE_EXISTS,
+                Ok(false) => {}
+                Err(e) => {
+                    log_msg(&format!("OneDrive existence check error ({rel}): {e:#}"));
+                    return FS_FILE_WRITEERROR;
+                }
+            }
+        }
+
+        match upload::upload_file(&client, &settings, local_path, &rel, |pct| {
             report_progress(&local, &remote, pct)
         }) {
             Ok(TransferOutcome::Ok) => FS_FILE_OK,
@@ -629,12 +681,13 @@ pub unsafe extern "system" fn FsRenMovFileW(
     old_name: *const u16,
     new_name: *const u16,
     r#move: c_int,
-    _over_write: c_int,
+    over_write: c_int,
     _remote_info: *const RemoteInfoStruct,
 ) -> c_int {
     let res = catch_unwind(|| {
         if r#move == 0 {
-            return FS_FILE_WRITEERROR;
+            // Let Total Commander fall back to download + upload for remote-to-remote copies.
+            return FS_FILE_NOTSUPPORTED;
         }
         let old_raw = unsafe { wstr_to_string(old_name) };
         let new_raw = unsafe { wstr_to_string(new_name) };
@@ -650,9 +703,20 @@ pub unsafe extern "system" fn FsRenMovFileW(
                 },
             ) if old_acc == new_acc => {
                 let settings = config::load_settings();
-                match GraphClient::new(old_acc, settings)
-                    .and_then(|c| c.rename_or_move(&old_rel, &new_rel))
+                let client = match GraphClient::new(old_acc, settings) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log_msg(&format!("OneDrive client init error: {e:#}"));
+                        return FS_FILE_WRITEERROR;
+                    }
+                };
+                if over_write == 0
+                    && old_rel != new_rel
+                    && client.item_exists(&new_rel).unwrap_or(false)
                 {
+                    return FS_FILE_EXISTS;
+                }
+                match client.rename_or_move(&old_rel, &new_rel, over_write != 0) {
                     Ok(_) => FS_FILE_OK,
                     Err(e) => {
                         log_msg(&format!("OneDrive rename/move error: {e:#}"));
@@ -660,7 +724,7 @@ pub unsafe extern "system" fn FsRenMovFileW(
                     }
                 }
             }
-            _ => FS_FILE_WRITEERROR,
+            _ => FS_FILE_NOTSUPPORTED,
         }
     });
     res.unwrap_or(FS_FILE_WRITEERROR)
@@ -669,6 +733,17 @@ pub unsafe extern "system" fn FsRenMovFileW(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_fsplugin_h_constants() {
+        assert_eq!(FS_FILE_OK, 0);
+        assert_eq!(FS_FILE_EXISTS, 1);
+        assert_eq!(FS_FILE_NOTFOUND, 2);
+        assert_eq!(FS_FILE_READERROR, 3);
+        assert_eq!(FS_FILE_WRITEERROR, 4);
+        assert_eq!(FS_FILE_USERABORT, 5);
+        assert_eq!(FS_FILE_NOTSUPPORTED, 6);
+    }
 
     #[test]
     fn parses_tc_virtual_paths() {

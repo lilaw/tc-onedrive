@@ -254,6 +254,21 @@ fn parse_oauth_callback(request_line: &str) -> Result<(String, String)> {
     ))
 }
 
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn wait_for_oauth_code(listener: TcpListener, expected_state: &str) -> Result<String> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + LOGIN_TIMEOUT;
@@ -296,14 +311,17 @@ fn wait_for_oauth_code(listener: TcpListener, expected_state: &str) -> Result<St
                  <h2>OneDrive 登录成功</h2><p>请关闭此标签页并返回 Total Commander。</p></body></html>"
                     .to_owned(),
             ),
-            Err(err) => (
-                "400 Bad Request",
-                format!(
-                    "<!doctype html><html><head><meta charset='utf-8'><title>OneDrive Fast</title></head>\
-                     <body style='font-family:Segoe UI,sans-serif;padding:40px;text-align:center'>\
-                     <h2>登录失败</h2><p>{err}</p></body></html>"
-                ),
-            ),
+            Err(err) => {
+                let safe_err = html_escape(&format!("{err:#}"));
+                (
+                    "400 Bad Request",
+                    format!(
+                        "<!doctype html><html><head><meta charset='utf-8'><title>OneDrive Fast</title></head>\
+                         <body style='font-family:Segoe UI,sans-serif;padding:40px;text-align:center'>\
+                         <h2>登录失败</h2><p>{safe_err}</p></body></html>"
+                    ),
+                )
+            }
         };
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -343,7 +361,7 @@ pub fn browser_login(settings: &Settings) -> Result<String> {
     open_browser(auth_url.as_str());
     let code = wait_for_oauth_code(listener, &state)?;
 
-    let http = config::build_http_client(settings, 30)?;
+    let http = config::build_http_client(settings, Some(30))?;
     let resp = http
         .post(TOKEN_ENDPOINT)
         .form(&[
@@ -397,6 +415,19 @@ pub fn browser_login(settings: &Settings) -> Result<String> {
 
 /// Returns a valid bearer access token for `account`, refreshing silently if near expiry.
 pub fn valid_access_token(account: &str, settings: &Settings) -> Result<String> {
+    get_access_token_inner(account, settings, false)
+}
+
+/// Forces an immediate refresh of the bearer access token (used on `401 Unauthorized`).
+pub fn force_refresh_access_token(account: &str, settings: &Settings) -> Result<String> {
+    get_access_token_inner(account, settings, true)
+}
+
+fn get_access_token_inner(
+    account: &str,
+    settings: &Settings,
+    force_refresh: bool,
+) -> Result<String> {
     let _guard = auth_lock().lock().unwrap();
     let mut map = load_accounts_map();
     let stored = map
@@ -404,7 +435,8 @@ pub fn valid_access_token(account: &str, settings: &Settings) -> Result<String> 
         .with_context(|| format!("account not found: {account}"))?;
 
     let now = unix_now();
-    if !stored.access_token_enc.is_empty()
+    if !force_refresh
+        && !stored.access_token_enc.is_empty()
         && stored.expires_at > now.saturating_add(120)
         && let Ok(token) = unprotect_secret(&stored.access_token_enc)
     {
@@ -419,7 +451,7 @@ pub fn valid_access_token(account: &str, settings: &Settings) -> Result<String> 
         stored.client_id.trim()
     };
 
-    let http = config::build_http_client(settings, 30)?;
+    let http = config::build_http_client(settings, Some(30))?;
     let resp = http
         .post(TOKEN_ENDPOINT)
         .form(&[
