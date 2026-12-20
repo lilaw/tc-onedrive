@@ -1,0 +1,5 @@
+/target
+*.wfx64
+*.zip
+*.odpart
+*.odpart.json

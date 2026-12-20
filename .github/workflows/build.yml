@@ -1,0 +1,72 @@
+name: Build WFX64 Plugin
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test, Clippy & Package onedrive_fast.wfx64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tc-onedrive-msvc
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test 2>&1 | Tee-Object -FilePath build.log; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Clippy
+        shell: pwsh
+        run: cargo clippy --all-targets -- -D warnings 2>&1 | Tee-Object -FilePath build.log; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build release DLL
+        shell: pwsh
+        run: cargo build --release 2>&1 | Tee-Object -FilePath build.log; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package tc-onedrive-wfx64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Force target\release\tc_onedrive.dll dist\onedrive_fast.wfx64
+          Copy-Item -Force pluginst.inf dist\pluginst.inf
+          Compress-Archive -Force -Path dist\onedrive_fast.wfx64, dist\pluginst.inf -DestinationPath tc-onedrive-wfx64.zip
+          Get-Item tc-onedrive-wfx64.zip, dist\onedrive_fast.wfx64 | Select-Object Name, Length
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc-onedrive-wfx64
+          path: tc-onedrive-wfx64.zip
+          if-no-files-found: error
+      - name: Publish to wfx-latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for ($i = 0; $i -lt 3; $i++) {
+            gh release view wfx-latest 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create wfx-latest --title "TC OneDrive Fast WFX64 Latest" --notes "Automated build (${{ github.sha }})" --prerelease 2>$null
+            }
+            gh release upload wfx-latest tc-onedrive-wfx64.zip --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 3
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to publish release asset' }
+      - name: Upload build log on failure
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if (Test-Path build.log) {
+            gh release view wfx-latest 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { gh release create wfx-latest --title "TC OneDrive Fast WFX64 Latest" --notes "Automated build log" --prerelease }
+            gh release upload wfx-latest build.log --clobber
+          }

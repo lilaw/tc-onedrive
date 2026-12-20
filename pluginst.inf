@@ -1,0 +1,5 @@
+[plugininstall]
+description=OneDrive Fast WFX (Multi-thread & Resumable Download/Upload)
+type=wfx
+file=onedrive_fast.wfx64
+defaultdir=OneDrive Fast
