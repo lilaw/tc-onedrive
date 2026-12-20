@@ -311,7 +311,7 @@ pub fn upload_file(
 
         let resp = match send_res {
             Ok(r) => r,
-            Err(err) if frag_attempt < 3 => {
+            Err(_) if frag_attempt < 3 => {
                 frag_attempt += 1;
                 std::thread::sleep(std::time::Duration::from_secs(u64::from(frag_attempt)));
                 if let Ok(probe) = client.http_meta.get(&upload_url).send()

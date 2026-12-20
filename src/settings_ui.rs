@@ -60,6 +60,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_item(
         buf: &mut Vec<u16>,
         style: u32,
@@ -213,7 +214,7 @@ mod win {
     fn read_dlg_text(hwnd: HWND, id: u16) -> String {
         let mut buf = [0u16; 512];
         let len = unsafe { GetDlgItemTextW(hwnd, id as i32, buf.as_mut_ptr(), buf.len() as i32) };
-        if len <= 0 {
+        if len == 0 {
             return String::new();
         }
         String::from_utf16_lossy(&buf[..len as usize])
@@ -299,6 +300,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn show_settings_dialog(parent: HWND) -> bool {
         let current = config::load_settings();
         *ACTIVE_SETTINGS.lock().unwrap() = Some(current);
@@ -317,6 +319,7 @@ mod win {
         *SAVED_FLAG.lock().unwrap()
     }
 
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn message_box(parent: HWND, title: &str, text: &str, is_error: bool) {
         let t = to_wide(title);
         let m = to_wide(text);
