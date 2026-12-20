@@ -149,7 +149,7 @@ pub fn upload_file(
     if total_size <= SIMPLE_UPLOAD_LIMIT {
         let mut bytes = Vec::with_capacity(total_size as usize);
         file.read_to_end(&mut bytes)?;
-        let url = graph::content_url_for_path(remote_rel);
+        let url = client.content_url(remote_rel)?;
         let mut token = client.token()?;
         let mut resp = graph::send_with_retry(|| {
             client
@@ -213,7 +213,7 @@ pub fn upload_file(
     let upload_url = match upload_url {
         Some(url) => url,
         None => {
-            let create_url = graph::upload_session_url_for_path(remote_rel);
+            let create_url = client.upload_session_url(remote_rel)?;
             let body = serde_json::json!({
                 "item": { "@microsoft.graph.conflictBehavior": "replace" }
             });

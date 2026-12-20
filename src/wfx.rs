@@ -214,11 +214,15 @@ fn make_find_entry(name: &str, is_dir: bool, size: u64, mtime_ticks: u64) -> Win
 
 fn drive_item_to_find(item: &DriveItem) -> Win32FindDataW {
     let ticks = item
-        .last_modified
-        .as_deref()
+        .effective_last_modified()
         .map(graph::rfc3339_to_filetime)
         .unwrap_or(0);
-    make_find_entry(&item.name, item.is_dir(), if item.is_dir() { 0 } else { item.size }, ticks)
+    make_find_entry(
+        &item.name,
+        item.is_dir(),
+        if item.is_dir() { 0 } else { item.effective_size() },
+        ticks,
+    )
 }
 
 fn report_progress(source: &str, target: &str, percent: i32) -> bool {
@@ -558,9 +562,9 @@ pub unsafe extern "system" fn FsGetFileW(
             .or_else(|| item.etag.clone())
             .unwrap_or_default();
         let refresh_item_id = item.id.clone();
+        let refresh_drive_id = item.drive_id().map(str::to_owned);
         let remote_mtime = item
-            .last_modified
-            .as_deref()
+            .effective_last_modified()
             .map(graph::rfc3339_to_filetime)
             .and_then(graph::filetime_to_system_time);
         let refresh_acc = account.clone();
@@ -571,12 +575,12 @@ pub unsafe extern "system" fn FsGetFileW(
             &settings,
             &item.id,
             &version_tag,
-            item.size,
+            item.effective_size(),
             download_url,
             &local_path,
             move || {
                 let c = GraphClient::new(refresh_acc.clone(), refresh_settings.clone())?;
-                c.refresh_download_url(&refresh_item_id)
+                c.refresh_download_url(refresh_drive_id.as_deref(), &refresh_item_id)
             },
             |pct| report_progress(&remote, &local, pct),
         );
@@ -674,6 +678,7 @@ pub unsafe extern "system" fn FsDeleteFileW(remote_name: *const u16) -> c_int {
         match parse_virtual_path(&raw) {
             VirtualPath::AccountRoot(account) => {
                 graph::invalidate_cache(&account);
+                graph::clear_account_mounts(&account);
                 auth::remove_account(&account).unwrap_or(false) as c_int
             }
             VirtualPath::Remote { account, rel } => {
@@ -695,6 +700,7 @@ pub unsafe extern "system" fn FsRemoveDirW(remote_name: *const u16) -> c_int {
         match parse_virtual_path(&raw) {
             VirtualPath::AccountRoot(account) => {
                 graph::invalidate_cache(&account);
+                graph::clear_account_mounts(&account);
                 auth::remove_account(&account).unwrap_or(false) as c_int
             }
             VirtualPath::Remote { account, rel } => {
