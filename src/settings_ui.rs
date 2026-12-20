@@ -63,6 +63,7 @@ mod win {
     #[allow(clippy::too_many_arguments)]
     fn push_item(
         buf: &mut Vec<u16>,
+        item_count: &mut u16,
         style: u32,
         x: i16,
         y: i16,
@@ -84,20 +85,22 @@ mod win {
         buf.push(class_atom);
         buf.extend_from_slice(&to_wide(text));
         buf.push(0); // extra creation data length
+        *item_count += 1;
     }
 
-    fn build_template() -> Vec<u16> {
+    fn build_template() -> Vec<u32> {
         let mut buf = Vec::with_capacity(1024);
         let style = WS_POPUP
             | WS_CAPTION
             | WS_SYSMENU
+            | WS_VISIBLE
             | DS_MODALFRAME as u32
             | DS_CENTER as u32
             | DS_SETFONT as u32;
-        let item_count: u16 = 14;
         push_u32(&mut buf, style);
         push_u32(&mut buf, 0); // dwExtendedStyle
-        buf.push(item_count);
+        let count_idx = buf.len();
+        buf.push(0); // cdit (patched automatically after all push_item calls)
         buf.push(0); // x
         buf.push(0); // y
         buf.push(300); // width in dialog units
@@ -108,8 +111,10 @@ mod win {
         buf.push(9); // font size
         buf.extend_from_slice(&to_wide("Segoe UI"));
 
+        let mut item_count = 0u16;
         push_item(
             &mut buf,
+            &mut item_count,
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             12,
             12,
@@ -120,9 +125,21 @@ mod win {
             "启用断点续传 (下载 .odpart / 大文件上传会话续传)",
         );
 
-        push_item(&mut buf, 0, 12, 36, 130, 12, 2001, CLASS_STATIC, "下载并发线程数 (1 - 16):");
         push_item(
             &mut buf,
+            &mut item_count,
+            0,
+            12,
+            36,
+            130,
+            12,
+            2001,
+            CLASS_STATIC,
+            "下载并发线程数 (1 - 16):",
+        );
+        push_item(
+            &mut buf,
+            &mut item_count,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             150,
             34,
@@ -133,9 +150,21 @@ mod win {
             "",
         );
 
-        push_item(&mut buf, 0, 12, 58, 130, 12, 2002, CLASS_STATIC, "下载分块大小 (MiB, 1 - 32):");
         push_item(
             &mut buf,
+            &mut item_count,
+            0,
+            12,
+            58,
+            130,
+            12,
+            2002,
+            CLASS_STATIC,
+            "下载分块大小 (MiB, 1 - 32):",
+        );
+        push_item(
+            &mut buf,
+            &mut item_count,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             150,
             56,
@@ -146,9 +175,21 @@ mod win {
             "",
         );
 
-        push_item(&mut buf, 0, 12, 80, 130, 12, 2003, CLASS_STATIC, "上传分片大小 (MiB, 4 - 60):");
         push_item(
             &mut buf,
+            &mut item_count,
+            0,
+            12,
+            80,
+            130,
+            12,
+            2003,
+            CLASS_STATIC,
+            "上传分片大小 (MiB, 4 - 60):",
+        );
+        push_item(
+            &mut buf,
+            &mut item_count,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             150,
             78,
@@ -159,9 +200,21 @@ mod win {
             "",
         );
 
-        push_item(&mut buf, 0, 12, 102, 130, 12, 2004, CLASS_STATIC, "HTTP/HTTPS 代理 (留空直连):");
         push_item(
             &mut buf,
+            &mut item_count,
+            0,
+            12,
+            102,
+            130,
+            12,
+            2004,
+            CLASS_STATIC,
+            "HTTP/HTTPS 代理 (留空直连):",
+        );
+        push_item(
+            &mut buf,
+            &mut item_count,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             150,
             100,
@@ -172,9 +225,21 @@ mod win {
             "",
         );
 
-        push_item(&mut buf, 0, 12, 124, 130, 12, 2005, CLASS_STATIC, "OAuth Client ID:");
         push_item(
             &mut buf,
+            &mut item_count,
+            0,
+            12,
+            124,
+            130,
+            12,
+            2005,
+            CLASS_STATIC,
+            "OAuth Client ID:",
+        );
+        push_item(
+            &mut buf,
+            &mut item_count,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             150,
             122,
@@ -187,6 +252,7 @@ mod win {
 
         push_item(
             &mut buf,
+            &mut item_count,
             BS_DEFPUSHBUTTON_U32 | WS_TABSTOP,
             174,
             148,
@@ -198,6 +264,7 @@ mod win {
         );
         push_item(
             &mut buf,
+            &mut item_count,
             WS_TABSTOP,
             234,
             148,
@@ -208,7 +275,12 @@ mod win {
             "取消",
         );
 
-        buf
+        buf[count_idx] = item_count;
+        align_dword(&mut buf);
+        // Pack into Vec<u32> to guarantee 4-byte DWORD alignment required by DialogBoxIndirectParamW.
+        buf.chunks_exact(2)
+            .map(|c| u32::from(c[0]) | (u32::from(c[1]) << 16))
+            .collect()
     }
 
     fn read_dlg_text(hwnd: HWND, id: u16) -> String {
@@ -326,6 +398,19 @@ mod win {
         let flags = MB_OK | if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
         unsafe {
             MessageBoxW(parent, m.as_ptr(), t.as_ptr(), flags);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dialog_template_has_visible_flag_and_exact_item_count() {
+            let tpl = build_template();
+            assert!((tpl[0] & WS_VISIBLE) != 0, "DLGTEMPLATE must include WS_VISIBLE");
+            let cdit = (tpl[2] & 0xFFFF) as u16;
+            assert_eq!(cdit, 13, "DLGTEMPLATE item count must match actual controls");
         }
     }
 }
