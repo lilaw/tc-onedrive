@@ -46,6 +46,7 @@ const FS_COPYFLAGS_RESUME: c_int = 2;
 const FS_EXEC_OK: c_int = 0;
 const FS_EXEC_ERROR: c_int = 1;
 const FS_EXEC_YOURSELF: c_int = -1;
+const FS_EXEC_SYMLINK: c_int = -2;
 
 // `FsGetBackgroundFlags`: support background download, upload, and user prompt (F5 -> F2).
 const BG_DOWNLOAD: c_int = 1;
@@ -368,8 +369,12 @@ pub unsafe extern "system" fn FsFindFirstW(
                     make_find_entry(VIRTUAL_ADD_ACCOUNT, false, 0, 0),
                     make_find_entry(VIRTUAL_SETTINGS, false, 0, 0),
                 ];
+                // Report saved accounts as connection entries (FILE_ATTRIBUTE_NORMAL, same as
+                // Ghisler's official Cloud/SFTP plugins) so pressing Delete/F8 logs out via
+                // FsDeleteFileW without TC recursively deleting cloud files, while Enter opens
+                // the account folder via FS_EXEC_SYMLINK.
                 for acc in auth::list_accounts() {
-                    list.push(make_find_entry(&acc, true, 0, 0));
+                    list.push(make_find_entry(&acc, false, 0, 0));
                 }
                 list
             }
@@ -476,6 +481,20 @@ pub unsafe extern "system" fn FsExecuteFileW(
             VirtualPath::Settings => {
                 settings_ui::show_settings_dialog(main_win);
                 FS_EXEC_OK
+            }
+            VirtualPath::AccountRoot(account) if verb_s == "open" || verb_s.is_empty() => {
+                if !remote_name.is_null() {
+                    let target = format!("\\{account}\\");
+                    let units: Vec<u16> = target
+                        .encode_utf16()
+                        .take(MAX_PATH.saturating_sub(1))
+                        .chain(std::iter::once(0))
+                        .collect();
+                    unsafe {
+                        ptr::copy_nonoverlapping(units.as_ptr(), remote_name, units.len());
+                    }
+                }
+                FS_EXEC_SYMLINK
             }
             _ => FS_EXEC_YOURSELF,
         }
@@ -644,13 +663,19 @@ pub unsafe extern "system" fn FsMkDirW(path: *const u16) -> c_int {
 pub unsafe extern "system" fn FsDeleteFileW(remote_name: *const u16) -> c_int {
     let res = catch_unwind(|| {
         let raw = unsafe { wstr_to_string(remote_name) };
-        let VirtualPath::Remote { account, rel } = parse_virtual_path(&raw) else {
-            return 0;
-        };
-        let settings = config::load_settings();
-        GraphClient::new(account, settings)
-            .and_then(|c| c.delete_path(&rel))
-            .is_ok() as c_int
+        match parse_virtual_path(&raw) {
+            VirtualPath::AccountRoot(account) => {
+                graph::invalidate_cache(&account);
+                auth::remove_account(&account).unwrap_or(false) as c_int
+            }
+            VirtualPath::Remote { account, rel } => {
+                let settings = config::load_settings();
+                GraphClient::new(account, settings)
+                    .and_then(|c| c.delete_path(&rel))
+                    .is_ok() as c_int
+            }
+            _ => 0,
+        }
     });
     res.unwrap_or(0)
 }
