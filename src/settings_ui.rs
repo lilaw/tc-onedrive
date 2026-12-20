@@ -278,8 +278,10 @@ mod win {
         buf[count_idx] = item_count;
         align_dword(&mut buf);
         // Pack into Vec<u32> to guarantee 4-byte DWORD alignment required by DialogBoxIndirectParamW.
-        buf.chunks_exact(2)
-            .map(|c| u32::from(c[0]) | (u32::from(c[1]) << 16))
+        buf.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16))
             .collect()
     }
 
